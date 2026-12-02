@@ -20,13 +20,36 @@ EMAIL=$(jq -r '.email' "$CONFIG_FILE")
 
 
 function getRouteConfig() {
-    cat route.template | awk -v host="$1" -v upstream="$2"  -v resolver="$RESOLVER_IP" '
+    cat route.template | awk -v host="$1" -v upstream="$2"  -v resolver="$RESOLVER_IP" \
+        -v maxbody="$3" -v buffering="$4" -v timeout="$5" '
     {
+        gsub(/MAX_BODY_SIZE/, maxbody);
+        gsub(/REQUEST_BUFFERING/, buffering);
+        gsub(/PROXY_TIMEOUT/, timeout);
         gsub(/HOST/, host);
         gsub(/UPSTREAM/, upstream);
         gsub(/RESOLVER/, resolver);
         print;
     }'
+}
+
+# Route files live in a persistent volume and certbot edits them in place to add
+# TLS, so existing files are never regenerated. Instead, on every start, bring the
+# tunable directives of an existing file in line with config.json.
+function syncRouteSettings() {
+    local file="$1" maxbody="$2" buffering="$3" timeout="$4"
+    local pair directive value
+
+    sed -i -E "s/^([[:space:]]*client_max_body_size)[[:space:]]+[^;]*;/\1 $maxbody;/" "$file"
+
+    for pair in "proxy_request_buffering:$buffering" "proxy_read_timeout:$timeout" "proxy_send_timeout:$timeout"; do
+        directive="${pair%%:*}"; value="${pair#*:}"
+        if grep -qE "^[[:space:]]*$directive[[:space:]]" "$file"; then
+            sed -i -E "s/^([[:space:]]*$directive)[[:space:]]+[^;]*;/\1 $value;/" "$file"
+        else
+            sed -i -E "s/^([[:space:]]*)(proxy_http_version[[:space:]]+1\.1;)/\1\2\n\1$directive $value;/" "$file"
+        fi
+    done
 }
 
 function getStreamConfig() {
@@ -40,10 +63,20 @@ function getStreamConfig() {
 }
 
 function createRoutes() {
-    jq -r '.routes[] | select(.type == null or .type == "http") | "\(.host) \(.upstream)"' $CONFIG_FILE | while read -r host upstream; do
-        test -f "$ROUTES_DIR/$host.conf" && { echo "Route for $host already exists, skipping..."; continue; }
+    # Optional per-route settings (defaults match the previous hardcoded/nginx defaults):
+    #   max_body_size      client_max_body_size, "0" = unlimited   (default "75M")
+    #   request_buffering  false streams uploads to the upstream   (default true)
+    #   timeout            proxy read/send timeout                 (default "60s")
+    jq -r '.routes[] | select(.type == null or .type == "http")
+        | "\(.host) \(.upstream) \(.max_body_size // "75M") \(if .request_buffering == false then "off" else "on" end) \(.timeout // "60s")"' \
+        $CONFIG_FILE | while read -r host upstream maxbody buffering timeout; do
+        if test -f "$ROUTES_DIR/$host.conf"; then
+            echo "Route for $host exists, syncing settings (max_body_size=$maxbody request_buffering=$buffering timeout=$timeout)";
+            syncRouteSettings "$ROUTES_DIR/$host.conf" "$maxbody" "$buffering" "$timeout";
+            continue;
+        fi
         echo "Creating route for $host -> $upstream";
-        getRouteConfig "$host" "$upstream" > "$ROUTES_DIR/$host.conf";
+        getRouteConfig "$host" "$upstream" "$maxbody" "$buffering" "$timeout" > "$ROUTES_DIR/$host.conf";
     done;
 }
 
